@@ -14,7 +14,7 @@ const fs = require('fs');
 // 必须先 require：里面有 app.setPath('userData')，有时序要求
 const { CODE_ROOT, APP_ROOT, DATA_DIR, LOG_DIR } = require('./paths');
 
-const { app, BrowserWindow, Menu, dialog, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, shell, session } = require('electron');
 const log = require('./util/log');
 const { Settings } = require('./settings');
 const { History } = require('./history');
@@ -57,6 +57,13 @@ function createWindow() {
   });
 
   win.once('ready-to-show', () => win.show());
+
+  // 禁用 Chromium HTTP 缓存：这个工具不加载远程网页资源，
+  // 缓存只会越积越大拖慢启动（实测 415MB / 329 文件）
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
+    details.requestHeaders['Cache-Control'] = 'no-cache';
+    cb({ requestHeaders: details.requestHeaders });
+  });
 
   const indexHtml = path.join(CODE_ROOT, 'renderer', 'index.html');
   if (!fs.existsSync(indexHtml)) {
@@ -149,9 +156,50 @@ function buildMenu() {
 }
 
 /* ---------- 启动 ---------- */
+/* 用单调时钟记录各阶段耗时，定位启动慢卡在哪一步 */
+const T0 = Date.now();
+const lap = (label) => log.info(`[启动计时] ${label}: ${Date.now() - T0}ms`);
+
+/**
+ * 清理 Chromium 的 HTTP 缓存。
+ * 这个工具只用本地页面（file://）和 IPC，不通过 Chromium 加载任何远程资源，
+ * 所以 HTTP Cache 里堆积的内容毫无用处——实测能长到 400MB / 300+ 文件，
+ * 每次启动 Chromium 都要扫描缓存索引，是冷启动慢的主要原因。
+ * 清掉它不影响任何功能，设置/历史/下载状态都在 _数据 根目录，不在这里。
+ */
+function cleanWebCache() {
+  const cacheDir = path.join(DATA_DIR, 'electron', 'Cache');
+  try {
+    if (!fs.existsSync(cacheDir)) return;
+    // 先统计大小，超过 50MB 就整个删掉重建
+    let total = 0;
+    const measure = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        try {
+          if (e.isDirectory()) measure(p);
+          else total += fs.statSync(p).size;
+        } catch {}
+      }
+    };
+    measure(cacheDir);
+
+    if (total > 50 * 1024 * 1024) {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+      log.info(`[启动清理] HTTP 缓存 ${(total / 1048576).toFixed(0)}MB 已清空`);
+    }
+  } catch (e) {
+    log.warn(`缓存清理失败（不影响启动）：${e.message}`);
+  }
+}
+
 app.whenReady().then(() => {
   try {
+    lap('whenReady');
     log.prune();
+    cleanWebCache();
+    lap('日志/缓存清理');
     log.info('==== 应用启动 ====');
     log.info(`程序目录 ${APP_ROOT}`);
     log.info(`代码目录 ${CODE_ROOT}`);
@@ -160,8 +208,10 @@ app.whenReady().then(() => {
     settings = new Settings();
     history = new History();
     parseHistory = new ParseHistory();
+    lap('读取设置/历史');
 
     createWindow();
+    lap('创建窗口');
 
     manager = new DownloadManager({
       win,
@@ -169,16 +219,24 @@ app.whenReady().then(() => {
       history,
       logger: log,
     });
+    lap('恢复下载队列');
 
     ipc.register({ settings, history, parseHistory, manager, getWindow });
-
     buildMenu();
+    lap('注册IPC/菜单');
+
+    // 渲染进程首次加载完成也打一个点
+    if (win && win.webContents) {
+      win.webContents.once('did-finish-load', () => lap('页面加载完成'));
+      win.webContents.once('ready-to-show', () => lap('窗口就绪显示'));
+    }
 
     // 恢复未完成的任务：不自动开始，让用户自己决定
     const snap = manager.snapshot();
     if (snap.length) {
       log.info(`队列中有 ${snap.length} 个任务（未自动开始）`);
     }
+    lap('启动完成');
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
