@@ -14,7 +14,32 @@ const fs = require('fs');
 // 必须先 require：里面有 app.setPath('userData')，有时序要求
 const { CODE_ROOT, APP_ROOT, DATA_DIR, LOG_DIR } = require('./paths');
 
-const { app, BrowserWindow, Menu, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, Menu, dialog, shell, session, crashReporter } = require('electron');
+
+/*
+ * 启动性能参数（必须在 app.whenReady 之前设置）
+ *
+ * 背景：本机 QQ 电脑管家的实时防护会对 exe/dll 做文件过滤，
+ * Electron 44 的 electron.exe 本身就 235MB，每次启动都可能被重扫。
+ * 这里尽量减少额外进程和资源加载：
+ *   - disable-gpu         不启动 GPU 进程（省一次 dll 加载和文件扫描）
+ *   - disable-software-rasterizer  不加载 SwiftShader 等软件渲染库
+ *   - disable-dev-shm-usage        避免共享内存分配开销
+ *   - disable-background-networking 不发起后台网络请求
+ *   - disable-features=... 关掉用不到的 Chromium 组件
+ */
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('disable-software-rasterizer');
+app.commandLine.appendSwitch('disable-background-networking');
+app.commandLine.appendSwitch('disable-sync');
+app.commandLine.appendSwitch('disable-default-apps');
+app.commandLine.appendSwitch('disable-extensions');
+app.commandLine.appendSwitch('no-first-run');
+app.commandLine.appendSwitch('no-default-browser-check');
+app.disableHardwareAcceleration();
+
+// 崩溃上报同样会拉起额外进程和网络连接，关掉
+crashReporter.start({ submitURL: '', uploadToServer: false });
 const log = require('./util/log');
 const { Settings } = require('./settings');
 const { History } = require('./history');
@@ -51,8 +76,11 @@ function createWindow() {
       preload: path.join(CODE_ROOT, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      // 关掉 sandbox：少起一个沙箱进程，少一次文件加载/扫描。
+      // preload 只用 contextBridge + ipcRenderer，不需要沙箱隔离。
+      sandbox: false,
       spellcheck: false,
+      backgroundThrottling: false,
     },
   });
 
